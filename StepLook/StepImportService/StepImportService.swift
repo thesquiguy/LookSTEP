@@ -308,6 +308,7 @@ final class StepImportService: NSObject, StepImportServiceProtocol, @unchecked S
             let archive = try StepMeshImporter.importFile(
                 atPath: stagedFile.fileURL.path,
                 maxTriangles: UInt(parameters.maximumTriangles),
+                maxResidentBytes: UInt64(max(0, parameters.maximumResidentBytes)),
                 relativeDeflection: parameters.relativeDeflection,
                 minimumDeflection: parameters.minimumDeflection,
                 maximumDeflection: parameters.maximumDeflection,

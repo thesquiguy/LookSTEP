@@ -1,5 +1,6 @@
 #import "StepMeshImporter.h"
 
+#include "../StepImportCore/StepParallelMeshing.hxx"
 #include "../StepImportCore/StepXCAFInterpretation.hxx"
 
 #include <BRepBndLib.hxx>
@@ -20,6 +21,7 @@
 #include <TopExp_Explorer.hxx>
 #include <TopoDS_Iterator.hxx>
 #include <TopoDS.hxx>
+#include <TopoDS_TShape.hxx>
 #include <TopTools_DataMapOfShapeInteger.hxx>
 #include <XCAFApp_Application.hxx>
 #include <XCAFDoc_DocumentTool.hxx>
@@ -66,6 +68,10 @@ constexpr double kSimplificationDeflectionFactor = 4.0;
 // triangle count. Each retry therefore also relaxes the angle.
 constexpr double kSimplificationAngularFactor = 2.0;
 constexpr int kMaximumSimplificationLevel = 2;
+// Above this share of the helper's resident cap, a new part starts meshing
+// only when no other part is in OCCT's mesher. The headroom above it covers
+// one more in-flight mesher plus the extracted buffers.
+constexpr double kMeshAdmissionResidentFraction = 0.6;
 // Archive header flag bits.
 constexpr uint32_t kArchiveFlagIncompleteGeometry = 1;
 constexpr uint32_t kArchiveFlagExplicitLengthUnit = 2;
@@ -100,6 +106,26 @@ struct Mesh {
     std::array<float, 6> bounds{};
     uint32_t faceCount = 0;
     uint32_t missingFaceCount = 0;
+    // Budget accounting for the in-order commit (see StepParallelMeshing.hxx).
+    stepviewer::mesh::MeshCounts counts;
+    // Worker time, summed across threads by the caller.
+    double mesherSeconds = 0;
+    double extractSeconds = 0;
+};
+
+// Everything about a unique part that does not depend on the tessellation
+// tier. Resolved once, serially, on the importing thread: OCAF/XCAF lookups
+// are not safe to make from mesh workers, and a coarser retry reuses all of it.
+struct DefinitionSource {
+    std::string stableID;
+    std::string name;
+    TopoDS_Shape shape;
+    uint64_t occurrences = 0;
+    // Faces + edges + vertices, counted once up front (capped just past the
+    // largest topology budget this definition could be given).
+    uint64_t topologyItems = 0;
+    TopTools_DataMapOfShapeInteger colorIndexByFace;
+    std::vector<std::array<float, 4>> faceColors;
 };
 
 struct Occurrence {
@@ -119,10 +145,7 @@ struct HierarchyNode {
     std::array<float, 12> localTransform{};
 };
 
-class PreviewLimitExceeded final : public std::runtime_error {
-public:
-    using std::runtime_error::runtime_error;
-};
+using stepviewer::mesh::PreviewLimitExceeded;
 
 struct XCAFDocumentScope {
     Handle(XCAFApp_Application) application;
@@ -301,19 +324,29 @@ void AppendMaterialGroup(Mesh &mesh,
     mesh.materialGroups.push_back({indexOffset, indexCount, hasFaceColor, linearColor});
 }
 
-Mesh Tessellate(const TopoDS_Shape &shape,
-                const TDF_Label &definitionLabel,
-                double relativeDeflection,
-                double minimumDeflection,
-                double maximumDeflection,
-                double angularDeflection,
-                uint64_t maximumTriangles,
-                uint64_t maximumVertices,
-                double &mesherSeconds,
-                double &styleSeconds,
-                double &extractSeconds) {
-    const uint64_t maximumTopologyItems = maximumTriangles > (UINT64_MAX - 1'024) / 8
-        ? UINT64_MAX : maximumTriangles * 8 + 1'024;
+// Resolves part names and face colors. Must run on the importing thread.
+void CollectDefinitionStyle(const TDF_Label &definitionLabel, DefinitionSource &definition) {
+    XCAFPrs_IndexedDataMapOfShapeStyle styles;
+    XCAFPrs::CollectStyleSettings(definitionLabel, TopLoc_Location(), styles);
+    const std::array<float, 4> noColor{0, 0, 0, 0};
+    // The definition root is the part-level fallback represented on each occurrence.
+    // Only descendant subshape styles become explicit face overrides in the shared mesh.
+    CollectInheritedFaceColors(definition.shape, styles, false, false, noColor,
+                               definition.colorIndexByFace, definition.faceColors);
+}
+
+// Counts the topology the serial importer's pre-check counted, stopping (and
+// failing) as soon as it passes `maximumTopologyItems`, the largest budget
+// this definition could be given. That bound is checked before anything is
+// stored, so grouping tables never grow past it.
+//
+// When `writtenShapes` is non-null it also collects every sub-shape BRepMesh
+// writes to (triangulations on faces, polygons on edges, plus vertices for
+// good measure). Definitions that share any of these are meshed by the same
+// worker, in order. The serial path passes null and builds no tables.
+uint64_t CountTopology(const TopoDS_Shape &shape,
+                       uint64_t maximumTopologyItems,
+                       std::vector<const void *> *writtenShapes) {
     uint64_t topologyItems = 0;
     for (TopAbs_ShapeEnum kind : {TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX}) {
         for (TopExp_Explorer explorer(shape, kind); explorer.More(); explorer.Next()) {
@@ -321,7 +354,32 @@ Mesh Tessellate(const TopoDS_Shape &shape,
                 throw PreviewLimitExceeded("The model exceeded the preview topology budget.");
             }
             ++topologyItems;
+            if (writtenShapes) writtenShapes->push_back(explorer.Current().TShape().get());
         }
+    }
+    if (writtenShapes) {
+        std::sort(writtenShapes->begin(), writtenShapes->end());
+        writtenShapes->erase(std::unique(writtenShapes->begin(), writtenShapes->end()),
+                             writtenShapes->end());
+    }
+    return topologyItems;
+}
+
+// Meshes and extracts one definition. Runs on a mesh worker: it may touch only
+// `definition` and the B-rep it owns, never the XCAF document.
+Mesh Tessellate(const DefinitionSource &definition,
+                double relativeDeflection,
+                double minimumDeflection,
+                double maximumDeflection,
+                double angularDeflection,
+                const stepviewer::mesh::MeshCaps &caps,
+                stepviewer::mesh::ExtractionReservation &reservation) {
+    const TopoDS_Shape &shape = definition.shape;
+    const uint64_t maximumTriangles = caps.triangles;
+    const uint64_t maximumVertices = caps.vertices;
+    const uint64_t topologyItems = definition.topologyItems;
+    if (topologyItems > caps.topologyItems) {
+        throw PreviewLimitExceeded("The model exceeded the preview topology budget.");
     }
 
     const double diagonal = ShapeDiagonal(shape);
@@ -342,28 +400,20 @@ Mesh Tessellate(const TopoDS_Shape &shape,
     // satisfies the request, so without this a coarsening retry silently reuses
     // the finer mesh and fails at the identical triangle count.
     parameters.AllowQualityDecrease = Standard_True;
-    // One helper performs one import at a time. Serial meshing avoids an
-    // unbounded per-face worker fan-out and gives previews a predictable peak.
+    // Parallelism is across parts (StepParallelMeshing.hxx), with a fixed
+    // worker count. OCCT's own per-face fan-out would multiply that by the
+    // core count and make the helper's peak memory unpredictable.
     parameters.InParallel = Standard_False;
     const auto mesherStart = std::chrono::steady_clock::now();
     BRepMesh_IncrementalMesh mesher(shape, parameters);
-    mesherSeconds += SecondsSince(mesherStart);
+    const double mesherSeconds = SecondsSince(mesherStart);
     if (!mesher.IsDone()) throw std::runtime_error("OpenCascade tessellation did not complete.");
-
-    const auto styleStart = std::chrono::steady_clock::now();
-    XCAFPrs_IndexedDataMapOfShapeStyle styles;
-    XCAFPrs::CollectStyleSettings(definitionLabel, TopLoc_Location(), styles);
-    TopTools_DataMapOfShapeInteger colorIndexByFace;
-    std::vector<std::array<float, 4>> faceColors;
-    const std::array<float, 4> noColor{0, 0, 0, 0};
-    // The definition root is the part-level fallback represented on each occurrence.
-    // Only descendant subshape styles become explicit face overrides in the shared mesh.
-    CollectInheritedFaceColors(shape, styles, false, false, noColor,
-                               colorIndexByFace, faceColors);
-    styleSeconds += SecondsSince(styleStart);
+    const TopTools_DataMapOfShapeInteger &colorIndexByFace = definition.colorIndexByFace;
+    const std::vector<std::array<float, 4>> &faceColors = definition.faceColors;
 
     const auto extractStart = std::chrono::steady_clock::now();
     Mesh mesh;
+    mesh.mesherSeconds = mesherSeconds;
     uint64_t totalNodes = 0;
     uint64_t totalIndices = 0;
     for (TopExp_Explorer explorer(shape, TopAbs_FACE); explorer.More(); explorer.Next()) {
@@ -388,6 +438,9 @@ Mesh Tessellate(const TopoDS_Shape &shape,
         || totalIndices > std::numeric_limits<size_t>::max()) {
         throw PreviewLimitExceeded("Tessellation exceeded the preview mesh budget.");
     }
+    // Claim this definition's share of the extraction budget shared with the
+    // other mesh workers before allocating anything.
+    reservation.Reserve(totalIndices / 3, totalNodes);
     mesh.positions.reserve(static_cast<size_t>(totalNodes));
     mesh.normals.reserve(static_cast<size_t>(totalNodes));
     mesh.indices.reserve(static_cast<size_t>(totalIndices));
@@ -440,7 +493,10 @@ Mesh Tessellate(const TopoDS_Shape &shape,
     }
     if (mesh.indices.empty()) throw std::runtime_error("A part did not contain meshable faces.");
     mesh.bounds = {minimum.x, minimum.y, minimum.z, maximum.x, maximum.y, maximum.z};
-    extractSeconds += SecondsSince(extractStart);
+    mesh.stableID = definition.stableID;
+    mesh.name = definition.name;
+    mesh.counts = {totalIndices / 3, totalNodes, topologyItems};
+    mesh.extractSeconds = SecondsSince(extractStart);
     return mesh;
 }
 
@@ -468,6 +524,7 @@ Float3 TransformPoint(const std::array<float, 12> &m, float x, float y, float z)
 
 + (nullable NSData *)importFileAtPath:(NSString *)path
                         maxTriangles:(NSUInteger)maxTriangles
+                    maxResidentBytes:(uint64_t)maxResidentBytes
                    relativeDeflection:(double)relativeDeflection
                    minimumDeflection:(double)minimumDeflection
                    maximumDeflection:(double)maximumDeflection
@@ -545,6 +602,7 @@ Float3 TransformPoint(const std::array<float, 12> &m, float x, float y, float z)
         const Handle(XCAFDoc_ShapeTool) shapeTool = XCAFDoc_DocumentTool::ShapeTool(document->Main());
         std::unordered_map<std::string, uint32_t> definitionByID;
         std::unordered_map<std::string, uint32_t> nodeByID;
+        std::vector<DefinitionSource> sources;
         std::vector<Mesh> definitions;
         std::vector<Occurrence> occurrences;
         std::vector<HierarchyNode> hierarchyNodes;
@@ -560,37 +618,10 @@ Float3 TransformPoint(const std::array<float, 12> &m, float x, float y, float z)
         Float3 globalMin{};
         Float3 globalMax{};
 
-        // Graceful degradation. A mesh-budget overrun is a property of the
-        // chosen tessellation, not of the source: the same document usually
-        // fits comfortably one tier coarser. Only the mesh phase repeats — the
-        // parse and XCAF transfer above dominate cost and are never redone —
-        // and the service's deadline watchdog still bounds the whole attempt.
-        // A coarsened result is marked simplified all the way to the badge so
-        // it is never mistaken for exact geometry.
-        int simplificationLevel = static_cast<int>(std::min<NSUInteger>(
-            startingSimplificationLevel,
-            static_cast<NSUInteger>(kMaximumSimplificationLevel)));
-        for (;;) {
-        const double simplificationScale =
-            std::pow(kSimplificationDeflectionFactor, simplificationLevel);
-        const double attemptRelativeDeflection = relativeDeflection * simplificationScale;
-        const double attemptMinimumDeflection = minimumDeflection * simplificationScale;
-        const double attemptMaximumDeflection = maximumDeflection * simplificationScale;
-        const double attemptAngularDeflection = kAngularDeflection
-            * std::pow(kSimplificationAngularFactor, simplificationLevel);
-        definitionByID.clear();
-        nodeByID.clear();
-        definitions.clear();
-        occurrences.clear();
-        hierarchyNodes.clear();
-        uniqueTriangleCount = 0;
-        displayedTriangles = 0;
-        totalFaces = 0;
-        missingFaces = 0;
-        materialGroups = 0;
-        coloredMaterialGroups = 0;
-        try {
-
+        // Tier-independent document pass. The hierarchy, occurrences, part
+        // shapes, names, and colors do not depend on the tessellation tier, so
+        // they are resolved once here rather than on every coarsening retry,
+        // and on this thread only: mesh workers never touch the XCAF document.
         std::vector<uint32_t> nodeAtDepth;
         XCAFPrs_DocumentExplorer hierarchyExplorer(
             document, XCAFPrs_DocumentExplorerFlags_NoStyle);
@@ -621,69 +652,38 @@ Float3 TransformPoint(const std::array<float, 12> &m, float x, float y, float z)
             nodeAtDepth[depth] = nodeIndex;
         }
 
-        // Count occurrence multiplicity before tessellating. A definition used
-        // thousands of times consumes the displayed-triangle budget thousands
-        // of times even though its vertex buffers are stored only once.
-        std::unordered_map<std::string, uint64_t> occurrenceCountByDefinition;
-        uint64_t occurrenceCount = 0;
-        XCAFPrs_DocumentExplorer countingExplorer(
-            document, XCAFPrs_DocumentExplorerFlags_OnlyLeafNodes);
-        for (; countingExplorer.More(); countingExplorer.Next()) {
-            if (occurrenceCount == kMaximumOccurrences) {
-                throw PreviewLimitExceeded("The assembly exceeded the preview occurrence budget.");
-            }
-            ++occurrenceCount;
-            const XCAFPrs_DocumentNode &node = countingExplorer.Current();
-            const TDF_Label definitionLabel =
-                stepviewer::xcaf::DefinitionLabel(node);
-            const std::string id = LabelID(definitionLabel);
-            auto [entry, inserted] = occurrenceCountByDefinition.emplace(id, 0);
-            if (inserted && occurrenceCountByDefinition.size() > kMaximumDefinitions) {
-                throw PreviewLimitExceeded("The assembly exceeded the preview definition budget.");
-            }
-            if (entry->second == std::numeric_limits<uint64_t>::max()) {
-                throw PreviewLimitExceeded("The assembly occurrence count overflowed.");
-            }
-            ++entry->second;
-        }
-
-        uint64_t committedDisplayedTriangles = 0;
+        // Unique definitions in first-occurrence order (the order the serial
+        // importer meshed them in), with their occurrence multiplicity. A
+        // definition used thousands of times consumes the displayed-triangle
+        // budget thousands of times even though its vertex buffers are stored
+        // only once.
+        std::vector<TDF_Label> definitionLabels;
         XCAFPrs_DocumentExplorer explorer(
             document, XCAFPrs_DocumentExplorerFlags_OnlyLeafNodes);
         for (; explorer.More(); explorer.Next()) {
+            if (occurrences.size() == kMaximumOccurrences) {
+                throw PreviewLimitExceeded("The assembly exceeded the preview occurrence budget.");
+            }
             const XCAFPrs_DocumentNode &node = explorer.Current();
             const TDF_Label definitionLabel =
                 stepviewer::xcaf::DefinitionLabel(node);
             const std::string id = LabelID(definitionLabel);
-            auto found = definitionByID.find(id);
-            if (found == definitionByID.end()) {
-                const uint64_t multiplicity = occurrenceCountByDefinition.at(id);
-                const uint64_t remainingDisplayedTriangles =
-                    static_cast<uint64_t>(maxTriangles) - committedDisplayedTriangles;
-                const uint64_t definitionTriangleBudget =
-                    remainingDisplayedTriangles / multiplicity;
-                if (definitionTriangleBudget == 0) {
-                    throw PreviewLimitExceeded("The assembly exceeded the preview triangle budget.");
+            auto [found, inserted] = definitionByID.emplace(
+                id, static_cast<uint32_t>(sources.size()));
+            if (inserted) {
+                if (sources.size() == kMaximumDefinitions) {
+                    throw PreviewLimitExceeded("The assembly exceeded the preview definition budget.");
                 }
-                const uint64_t definitionVertexBudget =
-                    definitionTriangleBudget > UINT32_MAX / 3
-                    ? UINT32_MAX : definitionTriangleBudget * 3;
-                const TopoDS_Shape shape = shapeTool->GetShape(definitionLabel);
-                if (shape.IsNull()) throw std::runtime_error("A referenced part has no shape.");
-                Mesh mesh = Tessellate(shape, definitionLabel, attemptRelativeDeflection,
-                                       attemptMinimumDeflection, attemptMaximumDeflection,
-                                       attemptAngularDeflection,
-                                       definitionTriangleBudget, definitionVertexBudget,
-                                       mesherSeconds, styleSeconds, extractSeconds);
-                mesh.stableID = id;
-                mesh.name = LabelName(definitionLabel);
-                const uint64_t definitionTriangles = mesh.indices.size() / 3;
-                uniqueTriangleCount += definitionTriangles;
-                committedDisplayedTriangles += definitionTriangles * multiplicity;
-                const uint32_t index = static_cast<uint32_t>(definitions.size());
-                definitions.push_back(std::move(mesh));
-                found = definitionByID.emplace(id, index).first;
+                DefinitionSource definition;
+                definition.stableID = id;
+                definition.shape = shapeTool->GetShape(definitionLabel);
+                if (definition.shape.IsNull()) {
+                    throw std::runtime_error("A referenced part has no shape.");
+                }
+                sources.push_back(std::move(definition));
+                definitionLabels.push_back(definitionLabel);
             }
+            ++sources[found->second].occurrences;
             const auto nodeEntry = nodeByID.find(node.Id.ToCString());
             if (nodeEntry == nodeByID.end()) {
                 throw std::runtime_error("A visible occurrence was missing from the hierarchy.");
@@ -691,7 +691,7 @@ Float3 TransformPoint(const std::array<float, 12> &m, float x, float y, float z)
             occurrences.push_back(MakeOccurrence(node, nodeEntry->second, found->second));
         }
 
-        if (definitions.empty() || occurrences.empty()) {
+        if (sources.empty() || occurrences.empty()) {
             if (error) *error = MakeError(ImportErrorCode::emptyGeometry, @"The STEP file did not contain visible geometry.");
             return nil;
         }
@@ -703,6 +703,93 @@ Float3 TransformPoint(const std::array<float, 12> &m, float x, float y, float z)
                 throw std::runtime_error("A hierarchy node referenced conflicting definitions.");
             }
             node.definitionIndex = occurrence.definitionIndex;
+        }
+
+        // One worker means the serial importer's schedule: no grouping tables.
+        const unsigned meshThreads = stepviewer::mesh::MeshThreadCount(
+            stepviewer::mesh::PerformanceCoreCount(), sources.size());
+        const bool parallelMeshing = meshThreads > 1;
+        const auto styleStart = std::chrono::steady_clock::now();
+        std::vector<uint64_t> multiplicity;
+        multiplicity.reserve(sources.size());
+        std::vector<std::vector<const void *>> writtenShapes;
+        if (parallelMeshing) writtenShapes.resize(sources.size());
+        for (size_t index = 0; index < sources.size(); ++index) {
+            DefinitionSource &definition = sources[index];
+            definition.name = LabelName(definitionLabels[index]);
+            // Topology is tier-independent; the limit is checked here, before
+            // any grouping table holds this definition's sub-shapes.
+            definition.topologyItems = CountTopology(
+                definition.shape,
+                stepviewer::mesh::LooseCaps(maxTriangles, definition.occurrences).topologyItems,
+                parallelMeshing ? &writtenShapes[index] : nullptr);
+            CollectDefinitionStyle(definitionLabels[index], definition);
+            multiplicity.push_back(definition.occurrences);
+        }
+        definitionLabels.clear();
+        const std::vector<std::vector<size_t>> meshGroups = parallelMeshing
+            ? stepviewer::mesh::GroupDefinitionsBySharedKeys(writtenShapes)
+            : stepviewer::mesh::SerialGroups(sources.size());
+        writtenShapes.clear();
+        writtenShapes.shrink_to_fit();
+        styleSeconds = SecondsSince(styleStart);
+        stepviewer::mesh::MeshScheduleStatistics meshSchedule;
+        // OCCT allocates its mesher working set before any counts are known,
+        // so it is bounded by measured memory rather than reserved: past this
+        // fraction of the helper's resident cap, parts mesh one at a time.
+        stepviewer::mesh::MeshMemoryOptions meshMemory;
+        meshMemory.admissionLimitBytes = static_cast<uint64_t>(
+            static_cast<double>(maxResidentBytes) * kMeshAdmissionResidentFraction);
+
+        // Graceful degradation. A mesh-budget overrun is a property of the
+        // chosen tessellation, not of the source: the same document usually
+        // fits comfortably one tier coarser. Only the mesh phase repeats — the
+        // parse, XCAF transfer, and document pass above are never redone —
+        // and the service's deadline watchdog still bounds the whole attempt.
+        // A coarsened result is marked simplified all the way to the badge so
+        // it is never mistaken for exact geometry.
+        int simplificationLevel = static_cast<int>(std::min<NSUInteger>(
+            startingSimplificationLevel,
+            static_cast<NSUInteger>(kMaximumSimplificationLevel)));
+        for (;;) {
+        const double simplificationScale =
+            std::pow(kSimplificationDeflectionFactor, simplificationLevel);
+        const double attemptRelativeDeflection = relativeDeflection * simplificationScale;
+        const double attemptMinimumDeflection = minimumDeflection * simplificationScale;
+        const double attemptMaximumDeflection = maximumDeflection * simplificationScale;
+        const double attemptAngularDeflection = kAngularDeflection
+            * std::pow(kSimplificationAngularFactor, simplificationLevel);
+        definitions.clear();
+        uniqueTriangleCount = 0;
+        displayedTriangles = 0;
+        totalFaces = 0;
+        missingFaces = 0;
+        materialGroups = 0;
+        coloredMaterialGroups = 0;
+        try {
+
+        // Unique parts are meshed concurrently on a bounded number of workers
+        // and committed in definition order, so the archive is byte-identical
+        // to a serial import. See StepParallelMeshing.hxx for the budget rules.
+        definitions = stepviewer::mesh::MeshDefinitionsInParallel<Mesh>(
+            multiplicity, meshGroups, static_cast<uint64_t>(maxTriangles), meshThreads,
+            [&](size_t index, const stepviewer::mesh::MeshCaps &caps,
+                stepviewer::mesh::ExtractionReservation &reservation) {
+                return Tessellate(sources[index], attemptRelativeDeflection,
+                                  attemptMinimumDeflection, attemptMaximumDeflection,
+                                  attemptAngularDeflection, caps, reservation);
+            },
+            [](const Mesh &mesh) { return mesh.counts; },
+            meshMemory, &meshSchedule);
+
+        uint64_t committedDisplayedTriangles = 0;
+        for (size_t index = 0; index < definitions.size(); ++index) {
+            const Mesh &mesh = definitions[index];
+            const uint64_t definitionTriangles = mesh.indices.size() / 3;
+            uniqueTriangleCount += definitionTriangles;
+            committedDisplayedTriangles += definitionTriangles * multiplicity[index];
+            mesherSeconds += mesh.mesherSeconds;
+            extractSeconds += mesh.extractSeconds;
         }
 
         for (const Mesh &mesh : definitions) {
@@ -833,6 +920,12 @@ Float3 TransformPoint(const std::array<float, 12> &m, float x, float y, float z)
                          @"unitScaleToMeters": @(unitScaleToMeters),
                          @"hasExplicitLengthUnit": @(hasExplicitLengthUnit),
                          @"simplificationLevel": @(simplificationLevel),
+                         @"meshThreads": @(meshSchedule.threads),
+                         @"meshGroups": @(meshSchedule.groups),
+                         @"largestMeshGroup": @(meshSchedule.largestGroup),
+                         @"meshDeferredExtractions": @(meshSchedule.deferred),
+                         @"meshMemoryWaits": @(meshSchedule.memoryWaits),
+                         @"meshPeakConcurrent": @(meshSchedule.peakConcurrentMeshes),
                          @"archiveBytes": @(archive.length)};
         }
         return archive;
