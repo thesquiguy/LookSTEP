@@ -25,8 +25,31 @@ struct StepMeshArchiveAllocationTests {
             impossibleHierarchyTableArchive(),
             description: "impossible hierarchy table"
         )
+        for (description, archive) in [
+            ("NaN position", meshArchive(positionX: .nan)),
+            ("NaN normal", meshArchive(normalZ: .nan)),
+        ] {
+            do {
+                _ = try StepMeshArchive.decode(archive)
+                fail("\(description) was accepted")
+            } catch StepMeshArchiveError.invalidCounts {
+                // Expected for a non-finite mesh coordinate.
+            } catch {
+                fail("\(description) returned the wrong error: \(error)")
+            }
+        }
+        for index: UInt32 in [3, .max] {
+            do {
+                _ = try StepMeshArchive.decode(meshArchive(lastIndex: index))
+                fail("out-of-range vertex index \(index) was accepted")
+            } catch StepMeshArchiveError.invalidIndex {
+                // Expected for an index that does not reference a vertex.
+            } catch {
+                fail("out-of-range vertex index \(index) returned the wrong error: \(error)")
+            }
+        }
         do {
-            let model = try StepMeshArchive.decode(validArchive())
+            let model = try StepMeshArchive.decode(meshArchive())
             guard model.definitions.count == 1,
                   model.occurrences.count == 1,
                   model.hierarchy.count == 1 else {
@@ -87,9 +110,13 @@ struct StepMeshArchiveAllocationTests {
         return data
     }
 
-    private static func validArchive() -> Data {
+    private static func meshArchive(
+        positionX: Float = 0,
+        normalZ: Float = 1,
+        lastIndex: UInt32 = 2
+    ) -> Data {
         var data = archiveHeader(definitions: 1, occurrences: 1, hierarchyNodes: 1)
-        appendValidDefinition(to: &data)
+        appendValidDefinition(to: &data, positionX: positionX, normalZ: normalZ, lastIndex: lastIndex)
         appendValidOccurrence(to: &data)
         appendValidHierarchyNode(to: &data)
         return data
@@ -118,7 +145,12 @@ struct StepMeshArchiveAllocationTests {
         return data
     }
 
-    private static func appendValidDefinition(to data: inout Data) {
+    private static func appendValidDefinition(
+        to data: inout Data,
+        positionX: Float = 0,
+        normalZ: Float = 1,
+        lastIndex: UInt32 = 2
+    ) {
         appendString("definition", to: &data)
         appendString("", to: &data)
         appendUInt32(3, to: &data)
@@ -126,15 +158,15 @@ struct StepMeshArchiveAllocationTests {
         appendUInt32(1, to: &data)
         appendVector(SIMD3(0, 0, 0), to: &data)
         appendVector(SIMD3(1, 1, 0), to: &data)
-        appendVector(SIMD3(0, 0, 0), to: &data)
+        appendVector(SIMD3(positionX, 0, 0), to: &data)
         appendVector(SIMD3(1, 0, 0), to: &data)
         appendVector(SIMD3(0, 1, 0), to: &data)
         appendVector(SIMD3(0, 0, 1), to: &data)
         appendVector(SIMD3(0, 0, 1), to: &data)
-        appendVector(SIMD3(0, 0, 1), to: &data)
+        appendVector(SIMD3(0, 0, normalZ), to: &data)
         appendUInt32(0, to: &data)
         appendUInt32(1, to: &data)
-        appendUInt32(2, to: &data)
+        appendUInt32(lastIndex, to: &data)
         appendUInt32(0, to: &data)
         appendUInt32(3, to: &data)
         appendUInt32(0, to: &data)

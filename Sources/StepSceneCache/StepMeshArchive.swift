@@ -459,19 +459,20 @@ private nonisolated struct ArchiveReader {
             }
             requiredBytes = nextRequiredBytes
         }
-        guard offset <= data.count, requiredBytes <= data.count - offset else {
+        guard offset >= 0, offset <= data.count, requiredBytes <= data.count - offset else {
             throw StepMeshArchiveError.declaredPayloadExceedsArchive
         }
     }
 
     mutating func readVectors(count: Int) throws -> [SIMD3<Float>] {
+        let stride = 3 * MemoryLayout<UInt32>.size
+        try requireRemaining([(count, stride)])
         let start = offset
         var result = [SIMD3<Float>]()
         result.reserveCapacity(count)
-        // The caller has validated the complete byte span before allocation.
         try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
             for index in 0..<count {
-                let vectorOffset = start + index * 12
+                let vectorOffset = start + index * stride
                 func scalar(_ delta: Int) -> Float {
                     Float(bitPattern: UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: vectorOffset + delta, as: UInt32.self)))
                 }
@@ -480,22 +481,26 @@ private nonisolated struct ArchiveReader {
                 result.append(vector)
             }
         }
-        offset += count * 12
+        offset += count * stride
         return result
     }
 
     mutating func readIndices(count: Int, vertexCount: Int) throws -> [UInt32] {
+        let stride = MemoryLayout<UInt32>.size
+        try requireRemaining([(count, stride)])
         let start = offset
         var result = [UInt32]()
         result.reserveCapacity(count)
         try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
-            for i in 0..<count {
-                let value = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: start + 4 * i, as: UInt32.self))
-                guard value < UInt32(vertexCount) else { throw StepMeshArchiveError.invalidIndex }
+            for index in 0..<count {
+                let value = UInt32(littleEndian: bytes.loadUnaligned(
+                    fromByteOffset: start + index * stride, as: UInt32.self
+                ))
+                guard Int(value) < vertexCount else { throw StepMeshArchiveError.invalidIndex }
                 result.append(value)
             }
         }
-        offset += count * 4
+        offset += count * stride
         return result
     }
 
