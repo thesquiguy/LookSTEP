@@ -68,6 +68,10 @@ constexpr double kSimplificationDeflectionFactor = 4.0;
 // triangle count. Each retry therefore also relaxes the angle.
 constexpr double kSimplificationAngularFactor = 2.0;
 constexpr int kMaximumSimplificationLevel = 2;
+// Above this share of the helper's resident cap, a new part starts meshing
+// only when no other part is in OCCT's mesher. The headroom above it covers
+// one more in-flight mesher plus the extracted buffers.
+constexpr double kMeshAdmissionResidentFraction = 0.6;
 // Archive header flag bits.
 constexpr uint32_t kArchiveFlagIncompleteGeometry = 1;
 constexpr uint32_t kArchiveFlagExplicitLengthUnit = 2;
@@ -117,6 +121,9 @@ struct DefinitionSource {
     std::string name;
     TopoDS_Shape shape;
     uint64_t occurrences = 0;
+    // Faces + edges + vertices, counted once up front (capped just past the
+    // largest topology budget this definition could be given).
+    uint64_t topologyItems = 0;
     TopTools_DataMapOfShapeInteger colorIndexByFace;
     std::vector<std::array<float, 4>> faceColors;
 };
@@ -328,19 +335,34 @@ void CollectDefinitionStyle(const TDF_Label &definitionLabel, DefinitionSource &
                                definition.colorIndexByFace, definition.faceColors);
 }
 
-// Every sub-shape BRepMesh writes to (triangulations on faces, polygons on
-// edges) plus vertices for good measure. Two definitions that share any of
-// these are meshed by the same worker, in order.
-std::vector<const void *> MeshWrittenShapes(const TopoDS_Shape &shape) {
-    std::vector<const void *> keys;
+// Counts the topology the serial importer's pre-check counted, stopping (and
+// failing) as soon as it passes `maximumTopologyItems`, the largest budget
+// this definition could be given. That bound is checked before anything is
+// stored, so grouping tables never grow past it.
+//
+// When `writtenShapes` is non-null it also collects every sub-shape BRepMesh
+// writes to (triangulations on faces, polygons on edges, plus vertices for
+// good measure). Definitions that share any of these are meshed by the same
+// worker, in order. The serial path passes null and builds no tables.
+uint64_t CountTopology(const TopoDS_Shape &shape,
+                       uint64_t maximumTopologyItems,
+                       std::vector<const void *> *writtenShapes) {
+    uint64_t topologyItems = 0;
     for (TopAbs_ShapeEnum kind : {TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX}) {
         for (TopExp_Explorer explorer(shape, kind); explorer.More(); explorer.Next()) {
-            keys.push_back(explorer.Current().TShape().get());
+            if (topologyItems == maximumTopologyItems) {
+                throw PreviewLimitExceeded("The model exceeded the preview topology budget.");
+            }
+            ++topologyItems;
+            if (writtenShapes) writtenShapes->push_back(explorer.Current().TShape().get());
         }
     }
-    std::sort(keys.begin(), keys.end());
-    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
-    return keys;
+    if (writtenShapes) {
+        std::sort(writtenShapes->begin(), writtenShapes->end());
+        writtenShapes->erase(std::unique(writtenShapes->begin(), writtenShapes->end()),
+                             writtenShapes->end());
+    }
+    return topologyItems;
 }
 
 // Meshes and extracts one definition. Runs on a mesh worker: it may touch only
@@ -350,19 +372,14 @@ Mesh Tessellate(const DefinitionSource &definition,
                 double minimumDeflection,
                 double maximumDeflection,
                 double angularDeflection,
-                const stepviewer::mesh::MeshCaps &caps) {
+                const stepviewer::mesh::MeshCaps &caps,
+                stepviewer::mesh::ExtractionReservation &reservation) {
     const TopoDS_Shape &shape = definition.shape;
     const uint64_t maximumTriangles = caps.triangles;
     const uint64_t maximumVertices = caps.vertices;
-    const uint64_t maximumTopologyItems = caps.topologyItems;
-    uint64_t topologyItems = 0;
-    for (TopAbs_ShapeEnum kind : {TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX}) {
-        for (TopExp_Explorer explorer(shape, kind); explorer.More(); explorer.Next()) {
-            if (topologyItems == maximumTopologyItems) {
-                throw PreviewLimitExceeded("The model exceeded the preview topology budget.");
-            }
-            ++topologyItems;
-        }
+    const uint64_t topologyItems = definition.topologyItems;
+    if (topologyItems > caps.topologyItems) {
+        throw PreviewLimitExceeded("The model exceeded the preview topology budget.");
     }
 
     const double diagonal = ShapeDiagonal(shape);
@@ -421,6 +438,9 @@ Mesh Tessellate(const DefinitionSource &definition,
         || totalIndices > std::numeric_limits<size_t>::max()) {
         throw PreviewLimitExceeded("Tessellation exceeded the preview mesh budget.");
     }
+    // Claim this definition's share of the extraction budget shared with the
+    // other mesh workers before allocating anything.
+    reservation.Reserve(totalIndices / 3, totalNodes);
     mesh.positions.reserve(static_cast<size_t>(totalNodes));
     mesh.normals.reserve(static_cast<size_t>(totalNodes));
     mesh.indices.reserve(static_cast<size_t>(totalIndices));
@@ -504,6 +524,7 @@ Float3 TransformPoint(const std::array<float, 12> &m, float x, float y, float z)
 
 + (nullable NSData *)importFileAtPath:(NSString *)path
                         maxTriangles:(NSUInteger)maxTriangles
+                    maxResidentBytes:(uint64_t)maxResidentBytes
                    relativeDeflection:(double)relativeDeflection
                    minimumDeflection:(double)minimumDeflection
                    maximumDeflection:(double)maximumDeflection
@@ -684,29 +705,41 @@ Float3 TransformPoint(const std::array<float, 12> &m, float x, float y, float z)
             node.definitionIndex = occurrence.definitionIndex;
         }
 
+        // One worker means the serial importer's schedule: no grouping tables.
+        const unsigned meshThreads = stepviewer::mesh::MeshThreadCount(
+            stepviewer::mesh::PerformanceCoreCount(), sources.size());
+        const bool parallelMeshing = meshThreads > 1;
         const auto styleStart = std::chrono::steady_clock::now();
         std::vector<uint64_t> multiplicity;
         multiplicity.reserve(sources.size());
         std::vector<std::vector<const void *>> writtenShapes;
-        writtenShapes.reserve(sources.size());
+        if (parallelMeshing) writtenShapes.resize(sources.size());
         for (size_t index = 0; index < sources.size(); ++index) {
             DefinitionSource &definition = sources[index];
             definition.name = LabelName(definitionLabels[index]);
+            // Topology is tier-independent; the limit is checked here, before
+            // any grouping table holds this definition's sub-shapes.
+            definition.topologyItems = CountTopology(
+                definition.shape,
+                stepviewer::mesh::LooseCaps(maxTriangles, definition.occurrences).topologyItems,
+                parallelMeshing ? &writtenShapes[index] : nullptr);
             CollectDefinitionStyle(definitionLabels[index], definition);
             multiplicity.push_back(definition.occurrences);
-            writtenShapes.push_back(MeshWrittenShapes(definition.shape));
         }
         definitionLabels.clear();
-        const std::vector<std::vector<size_t>> meshGroups =
-            stepviewer::mesh::GroupDefinitionsBySharedKeys(writtenShapes);
+        const std::vector<std::vector<size_t>> meshGroups = parallelMeshing
+            ? stepviewer::mesh::GroupDefinitionsBySharedKeys(writtenShapes)
+            : stepviewer::mesh::SerialGroups(sources.size());
         writtenShapes.clear();
         writtenShapes.shrink_to_fit();
         styleSeconds = SecondsSince(styleStart);
-        const unsigned meshThreads = stepviewer::mesh::MeshThreadCount(
-            stepviewer::mesh::PerformanceCoreCount(),
-            static_cast<unsigned>(std::min<size_t>(
-                meshGroups.size(), std::numeric_limits<unsigned>::max())));
         stepviewer::mesh::MeshScheduleStatistics meshSchedule;
+        // OCCT allocates its mesher working set before any counts are known,
+        // so it is bounded by measured memory rather than reserved: past this
+        // fraction of the helper's resident cap, parts mesh one at a time.
+        stepviewer::mesh::MeshMemoryOptions meshMemory;
+        meshMemory.admissionLimitBytes = static_cast<uint64_t>(
+            static_cast<double>(maxResidentBytes) * kMeshAdmissionResidentFraction);
 
         // Graceful degradation. A mesh-budget overrun is a property of the
         // chosen tessellation, not of the source: the same document usually
@@ -740,13 +773,14 @@ Float3 TransformPoint(const std::array<float, 12> &m, float x, float y, float z)
         // to a serial import. See StepParallelMeshing.hxx for the budget rules.
         definitions = stepviewer::mesh::MeshDefinitionsInParallel<Mesh>(
             multiplicity, meshGroups, static_cast<uint64_t>(maxTriangles), meshThreads,
-            [&](size_t index, const stepviewer::mesh::MeshCaps &caps) {
+            [&](size_t index, const stepviewer::mesh::MeshCaps &caps,
+                stepviewer::mesh::ExtractionReservation &reservation) {
                 return Tessellate(sources[index], attemptRelativeDeflection,
                                   attemptMinimumDeflection, attemptMaximumDeflection,
-                                  attemptAngularDeflection, caps);
+                                  attemptAngularDeflection, caps, reservation);
             },
             [](const Mesh &mesh) { return mesh.counts; },
-            &meshSchedule);
+            meshMemory, &meshSchedule);
 
         uint64_t committedDisplayedTriangles = 0;
         for (size_t index = 0; index < definitions.size(); ++index) {
@@ -889,6 +923,9 @@ Float3 TransformPoint(const std::array<float, 12> &m, float x, float y, float z)
                          @"meshThreads": @(meshSchedule.threads),
                          @"meshGroups": @(meshSchedule.groups),
                          @"largestMeshGroup": @(meshSchedule.largestGroup),
+                         @"meshDeferredExtractions": @(meshSchedule.deferred),
+                         @"meshMemoryWaits": @(meshSchedule.memoryWaits),
+                         @"meshPeakConcurrent": @(meshSchedule.peakConcurrentMeshes),
                          @"archiveBytes": @(archive.length)};
         }
         return archive;

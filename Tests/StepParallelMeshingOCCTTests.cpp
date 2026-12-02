@@ -168,7 +168,11 @@ int main(int argc, char **argv) {
         const auto start = std::chrono::steady_clock::now();
         const std::vector<Extracted> parallel = MeshDefinitionsInParallel<Extracted>(
             multiplicity, groups, UINT32_MAX, threads,
-            [&](size_t index, const MeshCaps &) { return MeshAndExtract(shapes[index], tier[0], tier[1]); },
+            [&](size_t index, const MeshCaps &, ExtractionReservation &reservation) {
+                Extracted mesh = MeshAndExtract(shapes[index], tier[0], tier[1]);
+                reservation.Reserve(mesh.counts.triangles, mesh.counts.vertices);
+                return mesh;
+            },
             [](const Extracted &mesh) { return mesh.counts; });
         if (tier == kFine) {
             parallelSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

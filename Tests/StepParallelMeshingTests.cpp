@@ -6,6 +6,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -37,8 +39,10 @@ struct FakeDefinition {
     bool fatal = false;   // e.g. "A part has no finite bounds."
 };
 
-// What Tessellate does with its caps: topology first, then the mesh budget.
-FakeMesh FakeTessellate(size_t index, const FakeDefinition &definition, const MeshCaps &caps) {
+// What Tessellate does with its caps: topology first, then the mesh budget,
+// then the shared reservation, then the allocation.
+FakeMesh FakeTessellate(size_t index, const FakeDefinition &definition, const MeshCaps &caps,
+                        ExtractionReservation &reservation) {
     if (definition.counts.topologyItems > caps.topologyItems) {
         throw PreviewLimitExceeded("The model exceeded the preview topology budget.");
     }
@@ -46,6 +50,7 @@ FakeMesh FakeTessellate(size_t index, const FakeDefinition &definition, const Me
     if (definition.counts.vertices > caps.vertices || definition.counts.triangles > caps.triangles) {
         throw PreviewLimitExceeded("Tessellation exceeded the preview mesh budget.");
     }
+    reservation.Reserve(definition.counts.triangles, definition.counts.vertices);
     return {index, definition.counts};
 }
 
@@ -65,7 +70,8 @@ RunResult SerialReference(const std::vector<FakeDefinition> &definitions, uint64
             const uint64_t budget = (maximum - committed) / definitions[index].multiplicity;
             if (budget == 0) throw PreviewLimitExceeded("triangle budget");
             const MeshCaps caps{budget, VertexCapForTriangles(budget), TopologyCapForTriangles(budget)};
-            FakeMesh mesh = FakeTessellate(index, definitions[index], caps);
+            ExtractionReservation unconditional(nullptr, 1);
+            FakeMesh mesh = FakeTessellate(index, definitions[index], caps, unconditional);
             committed += mesh.counts.triangles * definitions[index].multiplicity;
             run.meshes.push_back(mesh);
         }
@@ -83,18 +89,19 @@ RunResult Parallel(const std::vector<FakeDefinition> &definitions,
                    const std::vector<std::vector<size_t>> &groups,
                    uint64_t maximum,
                    unsigned threads,
-                   bool jitter) {
+                   bool jitter,
+                   MeshScheduleStatistics *statistics = nullptr) {
     std::vector<uint64_t> multiplicity;
     for (const auto &definition : definitions) multiplicity.push_back(definition.multiplicity);
     RunResult run;
     try {
         run.meshes = MeshDefinitionsInParallel<FakeMesh>(
             multiplicity, groups, maximum, threads,
-            [&](size_t index, const MeshCaps &caps) {
+            [&](size_t index, const MeshCaps &caps, ExtractionReservation &reservation) {
                 if (jitter) std::this_thread::sleep_for(std::chrono::microseconds((index * 7919) % 200));
-                return FakeTessellate(index, definitions[index], caps);
+                return FakeTessellate(index, definitions[index], caps, reservation);
             },
-            [](const FakeMesh &mesh) { return mesh.counts; });
+            [](const FakeMesh &mesh) { return mesh.counts; }, {}, statistics);
     } catch (const PreviewLimitExceeded &) {
         run.outcome = Outcome::limit;
     } catch (...) {
@@ -113,21 +120,29 @@ void TestMatchesSerialReference() {
     std::mt19937_64 random(20261202);
     size_t successes = 0;
     size_t limits = 0;
+    size_t deferred = 0;
     for (int trial = 0; trial < 3'000; ++trial) {
         const size_t count = 1 + random() % 40;
+        const uint64_t maximum = 1'000 + random() % 400'000;
+        const uint64_t maximumForVertices = maximum * 2;
         const bool anyFatal = trial % 5 == 0;
         std::vector<FakeDefinition> definitions(count);
         for (auto &definition : definitions) {
             definition.counts.triangles = 1 + random() % 5'000;
             definition.counts.vertices = definition.counts.triangles / 2 + random() % (definition.counts.triangles * 3);
+            // Some triangulations carry unused nodes, so vertices can outrun
+            // triangles; that is what exhausts the shared vertex pool.
+            if (random() % 6 == 0) definition.counts.vertices = random() % (maximumForVertices + 1);
             definition.counts.topologyItems = random() % (definition.counts.triangles * 9 + 1'100);
             definition.multiplicity = 1 + (random() % 4 == 0 ? random() % 50 : 0);
             definition.fatal = anyFatal && random() % 15 == 0;
         }
-        const uint64_t maximum = 1'000 + random() % 400'000;
         const unsigned threads = 1 + random() % 6;
         const RunResult serial = SerialReference(definitions, maximum);
-        const RunResult parallel = Parallel(definitions, Singletons(count), maximum, threads, trial % 10 == 0);
+        MeshScheduleStatistics statistics;
+        const RunResult parallel = Parallel(definitions, Singletons(count), maximum, threads,
+                                            trial % 10 == 0, &statistics);
+        deferred += statistics.deferred;
         const std::string label = "trial " + std::to_string(trial);
 
         // A model that fits always succeeds with byte-identical, in-order output.
@@ -147,7 +162,9 @@ void TestMatchesSerialReference() {
         }
     }
     Expect(successes > 300 && limits > 300, "fuzz covered both fitting and overflowing models");
-    std::printf("reference fuzz: %zu successes, %zu limit failures\n", successes, limits);
+    Expect(deferred > 0, "fuzz exercised deferred extraction");
+    std::printf("reference fuzz: %zu successes, %zu limit failures, %zu deferred extractions\n",
+                successes, limits, deferred);
 }
 
 void TestConcurrencyBounds() {
@@ -166,7 +183,7 @@ void TestConcurrencyBounds() {
     std::vector<size_t> orderInA;
     const auto results = MeshDefinitionsInParallel<FakeMesh>(
         multiplicity, groups, 1'000'000, 3,
-        [&](size_t index, const MeshCaps &) {
+        [&](size_t index, const MeshCaps &, ExtractionReservation &reservation) {
             const int now = inFlight.fetch_add(1) + 1;
             int previous = peak.load();
             while (now > previous && !peak.compare_exchange_weak(previous, now)) {}
@@ -177,6 +194,7 @@ void TestConcurrencyBounds() {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
             if (group) group->fetch_sub(1);
             inFlight.fetch_sub(1);
+            reservation.Reserve(10, 10);
             return FakeMesh{index, {10, 10, 10}};
         },
         [](const FakeMesh &mesh) { return mesh.counts; });
@@ -201,14 +219,14 @@ void TestAbandonsOverflowEarly() {
     try {
         MeshDefinitionsInParallel<FakeMesh>(
             multiplicity, Singletons(count), 1'000, 4,
-            [&](size_t index, const MeshCaps &caps) {
+            [&](size_t index, const MeshCaps &caps, ExtractionReservation &reservation) {
                 ++meshed;
                 const uint64_t triangles = 600;
                 if (triangles > caps.triangles) throw PreviewLimitExceeded("mesh budget");
+                reservation.Reserve(triangles, triangles);
                 return FakeMesh{index, {triangles, triangles, triangles}};
             },
-            [](const FakeMesh &mesh) { return mesh.counts; },
-            &statistics);
+            [](const FakeMesh &mesh) { return mesh.counts; }, {}, &statistics);
     } catch (const PreviewLimitExceeded &) {
         limited = true;
     }
@@ -226,12 +244,13 @@ void TestFatalErrorReportedInOrder() {
     try {
         MeshDefinitionsInParallel<FakeMesh>(
             multiplicity, Singletons(count), 1'000'000, 4,
-            [&](size_t index, const MeshCaps &) {
+            [&](size_t index, const MeshCaps &, ExtractionReservation &reservation) {
                 if (index == 3) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(20));
                     throw std::runtime_error("three");
                 }
                 if (index == 7) throw std::runtime_error("seven");
+                reservation.Reserve(1, 1);
                 return FakeMesh{index, {1, 1, 1}};
             },
             [](const FakeMesh &mesh) { return mesh.counts; });
@@ -247,6 +266,8 @@ void TestGrouping() {
     const auto groups = GroupDefinitionsBySharedKeys(owners);
     const std::vector<std::vector<size_t>> expected = {{0, 3, 5}, {1}, {2}, {4}, {6}};
     Expect(groups == expected, "shared keys group transitively, ordered by first member");
+    const std::vector<std::vector<size_t>> serial = {{0}, {1}, {2}};
+    Expect(SerialGroups(3) == serial, "the serial path uses one group per definition, in order");
 }
 
 void TestThreadCount() {
@@ -255,6 +276,7 @@ void TestThreadCount() {
     Expect(MeshThreadCount(12, 100) == kMaximumMeshThreads, "large chips are capped");
     Expect(MeshThreadCount(12, 2) == 2, "never more threads than parts");
     Expect(MeshThreadCount(12, 0) == 1, "empty models still get one thread");
+    Expect(MeshThreadCount(12, 1) == 1, "a single part takes the serial path");
     Expect(PerformanceCoreCount() >= 1, "core count is positive");
 }
 
@@ -269,6 +291,140 @@ void TestParallelForEachVisitsEveryIndexOnce() {
     ParallelForEachIndex(0, 4, [&](size_t) { Expect(false, "no calls for zero work"); });
 }
 
+
+// Releases all `count` callers at once, so every worker reaches the shared
+// budget with its counts known and nothing yet reserved.
+class StartingGate {
+public:
+    explicit StartingGate(int count) : waiting_(count) {}
+    void ArriveAndWait() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (--waiting_ == 0) {
+            changed_.notify_all();
+            return;
+        }
+        changed_.wait(lock, [&] { return waiting_ == 0; });
+    }
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    int waiting_;
+};
+
+// Four workers start together, each wanting 60% of the remaining budget.
+// Only one may claim it; the rest must be refused before allocating.
+void TestFourWorkersCannotClaimTheSameBudget() {
+    for (int round = 0; round < 200; ++round) {
+        const uint64_t maximum = 10'000;
+        std::vector<uint64_t> multiplicity(4, 1);
+        StartingGate gate(4);
+        std::atomic<int> granted{0};
+        std::atomic<int> refused{0};
+        std::atomic<int> allocated{0};
+        std::atomic<int> peakAllocated{0};
+        MeshScheduleStatistics statistics;
+        bool limited = false;
+        try {
+            MeshDefinitionsInParallel<FakeMesh>(
+                multiplicity, SerialGroups(4), maximum, 4,
+                [&](size_t index, const MeshCaps &caps, ExtractionReservation &reservation) {
+                    const MeshCounts counts{6'000, 3'000, 10};
+                    if (counts.triangles > caps.triangles) throw PreviewLimitExceeded("cap");
+                    gate.ArriveAndWait();
+                    try {
+                        reservation.Reserve(counts.triangles, counts.vertices);
+                    } catch (const ExtractionBudgetExhausted &) {
+                        ++refused;
+                        throw;
+                    }
+                    ++granted;
+                    const int now = allocated.fetch_add(1) + 1;
+                    int peak = peakAllocated.load();
+                    while (now > peak && !peakAllocated.compare_exchange_weak(peak, now)) {}
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    return FakeMesh{index, counts};
+                },
+                [](const FakeMesh &mesh) { return mesh.counts; }, {}, &statistics);
+        } catch (const PreviewLimitExceeded &) {
+            limited = true;
+        }
+        const std::string label = "round " + std::to_string(round);
+        Expect(granted.load() == 1, label + ": exactly one worker claims the budget (got "
+               + std::to_string(granted.load()) + ")");
+        Expect(refused.load() == 3, label + ": the other three are refused before allocating");
+        Expect(peakAllocated.load() == 1, label + ": only one output buffer was ever allocated");
+        Expect(statistics.peakReservedTriangles <= maximum, label + ": reservations never exceed the budget");
+        Expect(limited, label + ": the model is reported as not fitting");
+        Expect(statistics.peakConcurrentMeshes == 4, label + ": all four workers really ran together");
+    }
+
+    // The same start, but four quarters: all four fit and all are granted.
+    const uint64_t maximum = 10'000;
+    std::vector<uint64_t> multiplicity(4, 1);
+    StartingGate gate(4);
+    MeshScheduleStatistics statistics;
+    const auto results = MeshDefinitionsInParallel<FakeMesh>(
+        multiplicity, SerialGroups(4), maximum, 4,
+        [&](size_t index, const MeshCaps &, ExtractionReservation &reservation) {
+            gate.ArriveAndWait();
+            reservation.Reserve(2'500, 2'500);
+            return FakeMesh{index, {2'500, 2'500, 10}};
+        },
+        [](const FakeMesh &mesh) { return mesh.counts; }, {}, &statistics);
+    Expect(results.size() == 4, "four quarters of the budget all fit");
+    Expect(statistics.peakReservedTriangles == maximum, "the shared budget is filled exactly");
+}
+
+// OCCT's mesher memory is gated by measured resident size, separately from
+// the extraction budget: over the limit, only one part meshes at a time.
+void TestMemoryGateSerializesUnderPressure() {
+    for (const bool pressure : {false, true}) {
+        const size_t count = 24;
+        std::vector<uint64_t> multiplicity(count, 1);
+        MeshMemoryOptions memory;
+        memory.admissionLimitBytes = 1'000;
+        memory.residentBytes = [pressure] { return pressure ? uint64_t{5'000} : uint64_t{10}; };
+        MeshScheduleStatistics statistics;
+        std::atomic<int> inFlight{0};
+        std::atomic<int> peak{0};
+        const auto results = MeshDefinitionsInParallel<FakeMesh>(
+            multiplicity, SerialGroups(count), 1'000'000, 4,
+            [&](size_t index, const MeshCaps &, ExtractionReservation &reservation) {
+                const int now = inFlight.fetch_add(1) + 1;
+                int previous = peak.load();
+                while (now > previous && !peak.compare_exchange_weak(previous, now)) {}
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                inFlight.fetch_sub(1);
+                reservation.Reserve(10, 10);
+                return FakeMesh{index, {10, 10, 10}};
+            },
+            [](const FakeMesh &mesh) { return mesh.counts; }, memory, &statistics);
+        Expect(results.size() == count, "every part still meshes under memory pressure");
+        if (pressure) {
+            Expect(peak.load() == 1, "over the admission limit, parts mesh one at a time");
+            Expect(statistics.memoryWaits > 0, "memory waits are reported");
+        } else {
+            Expect(peak.load() > 1, "under the admission limit, parts mesh in parallel");
+            Expect(statistics.memoryWaits == 0, "no memory waits without pressure");
+        }
+    }
+}
+
+// Two parts whose vertices together exceed the shared vertex pool (but each
+// fits the serial per-part cap) must still import: the second is deferred and
+// extracted serially at commit, exactly as the serial importer would.
+void TestVertexPoolDefersInsteadOfFailing() {
+    std::vector<FakeDefinition> definitions(2);
+    for (auto &definition : definitions) definition.counts = {10, 2'000, 10};
+    const uint64_t maximum = 1'000;  // vertex pool = 3'000
+    MeshScheduleStatistics statistics;
+    const RunResult serial = SerialReference(definitions, maximum);
+    const RunResult parallel = Parallel(definitions, SerialGroups(2), maximum, 2, false, &statistics);
+    Expect(serial.outcome == Outcome::success, "the serial importer accepts this model");
+    Expect(parallel.outcome == Outcome::success, "so does the parallel importer");
+    Expect(statistics.deferred == 1, "one extraction was deferred to the serial commit");
+}
+
 } // namespace
 
 int main() {
@@ -278,6 +434,9 @@ int main() {
     TestFatalErrorReportedInOrder();
     TestAbandonsOverflowEarly();
     TestConcurrencyBounds();
+    TestFourWorkersCannotClaimTheSameBudget();
+    TestMemoryGateSerializesUnderPressure();
+    TestVertexPoolDefersInsteadOfFailing();
     TestMatchesSerialReference();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
