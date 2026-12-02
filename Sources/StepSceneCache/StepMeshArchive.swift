@@ -290,22 +290,9 @@ nonisolated enum StepMeshArchive {
                 (count: indexCount, stride: scalarBytes),
                 (count: materialGroupCount, stride: scalarBytes * 7),
             ])
-            var positions: [SIMD3<Float>] = []
-            var normals: [SIMD3<Float>] = []
-            positions.reserveCapacity(vertexCount)
-            normals.reserveCapacity(vertexCount)
-            for _ in 0..<vertexCount { positions.append(try reader.readVector3()) }
-            for _ in 0..<vertexCount { normals.append(try reader.readVector3()) }
-            guard positions.allSatisfy(\.allFinite), normals.allSatisfy(\.allFinite) else {
-                throw StepMeshArchiveError.invalidCounts
-            }
-            var indices: [UInt32] = []
-            indices.reserveCapacity(indexCount)
-            for _ in 0..<indexCount {
-                let index = try reader.readUInt32()
-                guard index < UInt32(vertexCount) else { throw StepMeshArchiveError.invalidIndex }
-                indices.append(index)
-            }
+            let positions = try reader.readVectors(count: vertexCount)
+            let normals = try reader.readVectors(count: vertexCount)
+            let indices = try reader.readIndices(count: indexCount, vertexCount: vertexCount)
             var materialGroups: [StepMeshMaterialGroup] = []
             materialGroups.reserveCapacity(materialGroupCount)
             var expectedIndexOffset = 0
@@ -475,6 +462,41 @@ private nonisolated struct ArchiveReader {
         guard offset <= data.count, requiredBytes <= data.count - offset else {
             throw StepMeshArchiveError.declaredPayloadExceedsArchive
         }
+    }
+
+    mutating func readVectors(count: Int) throws -> [SIMD3<Float>] {
+        let start = offset
+        var result = [SIMD3<Float>]()
+        result.reserveCapacity(count)
+        // The caller has validated the complete byte span before allocation.
+        try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            for index in 0..<count {
+                let vectorOffset = start + index * 12
+                func scalar(_ delta: Int) -> Float {
+                    Float(bitPattern: UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: vectorOffset + delta, as: UInt32.self)))
+                }
+                let vector = SIMD3(scalar(0), scalar(4), scalar(8))
+                guard vector.allFinite else { throw StepMeshArchiveError.invalidCounts }
+                result.append(vector)
+            }
+        }
+        offset += count * 12
+        return result
+    }
+
+    mutating func readIndices(count: Int, vertexCount: Int) throws -> [UInt32] {
+        let start = offset
+        var result = [UInt32]()
+        result.reserveCapacity(count)
+        try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            for i in 0..<count {
+                let value = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: start + 4 * i, as: UInt32.self))
+                guard value < UInt32(vertexCount) else { throw StepMeshArchiveError.invalidIndex }
+                result.append(value)
+            }
+        }
+        offset += count * 4
+        return result
     }
 
     mutating func readUInt32() throws -> UInt32 {
