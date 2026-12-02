@@ -44,6 +44,11 @@ contract without launching an app with
 `Tests/step_import_client_request_slot_tests.sh`. It proves stale-request
 rejection, exact-once teardown, connection retention until teardown, and
 release after terminal or external invalidation.
+Run the parallel-meshing scheduler contract (in-order results, budget
+equivalence with the serial importer, worker and shared-shape bounds) and the
+OCCT check that parallel meshes match serial meshes exactly with
+`Tests/step_parallel_meshing_tests.sh`. Set `STEPLOOK_TSAN=1` to run both under
+ThreadSanitizer.
 After an optimized LookSTEP build, run the real sandboxed XPC cancellation,
 teardown, and restart probe without a GUI host with
 `Tests/step_import_client_xpc_probe.sh`.
